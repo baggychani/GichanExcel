@@ -7,76 +7,131 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "릴리스 버전 (비워두면 package.json 버전 사용)"
-        required: false
+        description: "확인할 버전 (선택 사항, package.json과 일치해야 함)"
         type: string
-        default: ""
+      notes:
+        description: "앱에 표시할 변경 사항 (선택 사항, 설치 방법이나 마크다운 제외)"
+        type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-windows
+  cancel-in-progress: false
+
 jobs:
   release-windows:
     runs-on: windows-latest
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      RUSTUP_TOOLCHAIN: stable
+    defaults:
+      run:
+        shell: pwsh
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
         with:
-          node-version: lts/*
-          cache: npm
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Resolve release tag
-        id: release
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            INPUT="${{ github.event.inputs.version }}"
-            if [ -z "${INPUT// /}" ]; then
-              VERSION=$(node -p "require('./package.json').version")
-            else
-              VERSION="${INPUT#v}"
-            fi
-            echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
-            echo "Using release tag: v${VERSION}"
-          else
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
+        run: rustup toolchain install stable --profile minimal --target $env:TARGET
 
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Build installer (NSIS Setup)
-        uses: tauri-apps/tauri-action@v0
+      - name: Check version and prepare updater configuration
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tagName: ${{ steps.release.outputs.tag }}
-          releaseName: "기찬엑셀 ${{ steps.release.outputs.tag }}"
-          releaseBody: |
-            ## 다운로드
+          REQUESTED_VERSION: ${{ inputs.version }}
+          PUBLIC_KEY: ${{ vars.TAURI_SIGNING_PUBLIC_KEY }}
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $lock = Get-Content package-lock.json -Raw | ConvertFrom-Json -AsHashtable
+          $config = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $cargo = cargo metadata --no-deps --locked --format-version 1 --manifest-path src-tauri/Cargo.toml | ConvertFrom-Json
+          if ($version -notmatch '^(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}$' -or
+              $lock.version -ne $version -or $lock.packages[''].version -ne $version -or
+              $config.version -ne $version -or $cargo.packages[0].version -ne $version) {
+            throw 'package.json, package-lock.json, tauri.conf.json and Cargo.toml must use the same stable version.'
+          }
+          $tag = "v$version"
+          if (($env:REQUESTED_VERSION -and $env:REQUESTED_VERSION -cnotin @($version, $tag)) -or
+              ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne $tag)) {
+            throw "The release input and tag must match $tag."
+          }
+          if ((git tag --list $tag) -and (git rev-list -1 "refs/tags/$tag") -ne (git rev-parse HEAD)) {
+            throw "$tag already points to a different commit."
+          }
+          if ([string]::IsNullOrWhiteSpace($env:PUBLIC_KEY)) { throw 'Missing Actions variable TAURI_SIGNING_PUBLIC_KEY.' }
+          $overlay = @{
+            bundle = @{ createUpdaterArtifacts = $true }
+            plugins = @{ updater = @{ pubkey = $env:PUBLIC_KEY.Trim() } }
+          }
+          $overlay | ConvertTo-Json -Depth 5 | Set-Content "$env:RUNNER_TEMP/release.json" -Encoding utf8NoBOM
+          "APP_VERSION=$version" >> $env:GITHUB_ENV
 
-            **Setup (설치형)** — `GichanExcel_*_x64-setup.exe`
+      - run: npm ci
+      - run: npm test
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
-            Windows에 설치하고 xlsx / xls / csv 파일을 더블클릭으로 바로 열 수 있습니다.
+      - name: Build desktop app with the updater public key
+        run: npm run tauri -- build --ci --target $env:TARGET --no-bundle --config "$env:RUNNER_TEMP/release.json" -- --locked
 
-            ### 설치 방법
-            1. `GichanExcel_*_x64-setup.exe` 를 다운로드합니다.
-            2. 설치 마법사를 따라 진행합니다.
-            3. 시작 메뉴에서 **GichanExcel**을 실행합니다.
-          releaseDraft: false
-          prerelease: false
-          args: --target x86_64-pc-windows-msvc
+      - name: Test the production UI in Edge
+        run: npm run test:ui
+
+      - name: Sign Windows NSIS installer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (!$env:TAURI_SIGNING_PRIVATE_KEY) { throw 'Missing TAURI_SIGNING_PRIVATE_KEY.' }
+          npm run tauri -- bundle --ci --target $env:TARGET --bundles nsis --config "$env:RUNNER_TEMP/release.json"
+
+      - name: Prepare updater manifest and publish all files together
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          $version = $env:APP_VERSION
+          $tag = "v$version"
+          $name = "GichanExcel_$($version)_x64-setup.exe"
+          $installer = "src-tauri/target/$env:TARGET/release/bundle/nsis/$name"
+          $signature = (Get-Content -LiteralPath "$installer.sig" -Raw).Trim()
+          $key = (Get-Content "$env:RUNNER_TEMP/release.json" -Raw | ConvertFrom-Json).plugins.updater.pubkey
+
+          # Tauri only warns on a key mismatch. Compare the 8-byte Minisign key IDs
+          # and check for the signed version required by the updater before publishing.
+          function Get-SigningKeyId($encoded) {
+            $record = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded)) -split '\r?\n'
+            return [Convert]::ToHexString([Convert]::FromBase64String($record[1]), 2, 8)
+          }
+          $lines = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($signature)) -split '\r?\n'
+          if ((Get-SigningKeyId $key) -ne (Get-SigningKeyId $signature) -or
+              ($lines[2] -split '\t') -cnotcontains "version:$version") {
+            throw 'The signing key or signed version does not match the app.'
+          }
+
+          $manifest = @{
+            version = $version
+            notes = $env:NOTES
+            pub_date = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            platforms = @{
+              'windows-x86_64' = @{
+                signature = $signature
+                url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/download/$tag/$name"
+              }
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content latest.json -Encoding utf8NoBOM
+
+          $latest = gh release view --json tagName --jq '.tagName'
+          if ($LASTEXITCODE -ne 0 -or [version]$latest.TrimStart('v') -ge [version]$version) {
+            throw 'Release only a version newer than the current public release.'
+          }
+          $body = @($env:NOTES, '처음 설치하거나 1.2.0 이하 버전을 사용 중이면 아래 설치 파일을 실행해 주세요.', $name) -join "`n`n"
+          gh release create $tag $installer "$installer.sig" latest.json --latest --target $env:GITHUB_SHA --title "GichanExcel $tag" --notes $body.Trim()

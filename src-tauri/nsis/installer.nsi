@@ -1,4 +1,5 @@
-Unicode true
+Target {{installer_target}}
+Unicode {{unicode}}
 ManifestDPIAware true
 ; Add in `dpiAwareness` `PerMonitorV2` to manifest for Windows 10 1607+ (note this should not affect lower versions since they should be able to ignore this and pick up `dpiAware` `true` set by `ManifestDPIAware true`)
 ; Currently undocumented on NSIS's website but is in the Docs folder of source tree, see
@@ -23,6 +24,7 @@ ManifestDPIAwareness PerMonitorV2
 !include FileFunc.nsh
 !include x64.nsh
 !include WordFunc.nsh
+!include "Win\RestartManager.nsh"
 !include "utils.nsh"
 !include "FileAssociation.nsh"
 !include "Win\COM.nsh"
@@ -325,22 +327,19 @@ Function PageReinstallUpdateSelection
   ${EndIf}
 FunctionEnd
 Function PageLeaveReinstall
-  ; Upgrades should proceed without showing a maintenance choice page.
-  ${If} $R0 = 1
+  ; Only migrations need the previous uninstaller. Normal upgrades must
+  ; leave the working installation in place until the replacement is ready.
+  ${If} $WixMode = 1
     Goto reinst_uninstall
+  ${ElseIf} $LegacyProductMode = 1
+  ${AndIf} $R0 = 1
+    Goto reinst_uninstall
+  ${ElseIf} $UpdateMode = 1
+  ${OrIf} $R0 = 1
+    Goto reinst_done
   ${EndIf}
 
   ${NSD_GetState} $R2 $R1
-
-  ; If migrating from Wix, always uninstall
-  ${If} $WixMode = 1
-    Goto reinst_uninstall
-  ${EndIf}
-
-  ; In update mode, always proceeds without uninstalling
-  ${If} $UpdateMode = 1
-    Goto reinst_done
-  ${EndIf}
 
   ; $R0 holds whether same(0)/upgrading(1)/downgrading(-1) version
   ; $R1 holds the radio buttons state:
@@ -351,12 +350,6 @@ Function PageLeaveReinstall
       Goto reinst_done
     ${Else}                    ; User chose to uninstall
       Goto reinst_uninstall
-    ${EndIf}
-  ${ElseIf} $R0 = 1 ; Upgrading
-    ${If} $R1 = 1              ; User chose to uninstall
-      Goto reinst_uninstall
-    ${Else}
-      Goto reinst_done         ; User chose NOT to uninstall
     ${EndIf}
   ${ElseIf} $R0 = -1 ; Downgrading
     ${If} $R1 = 1              ; User chose to uninstall
@@ -671,10 +664,29 @@ Section Install
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
 
-  !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ; In passive mode CheckIfAppIsRunning force-kills other windows, which
+  ; may still contain unsaved documents. Leave them open and offer retry.
+  ${If} $UpdateMode <> 1
+    !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ${EndIf}
 
-  ; Copy main executable
-  File "${MAINBINARYSRCPATH}"
+  ; Extract alongside the old executable first. MOVEFILE_REPLACE_EXISTING
+  ; | MOVEFILE_WRITE_THROUGH avoids truncating it on an extraction failure.
+  ClearErrors
+  GetTempFileName $0 "$INSTDIR"
+  ${IfThen} ${Errors} ${|} Abort "설치 폴더에 임시 파일을 만들 수 없습니다." ${|}
+  File "/oname=$0" "${MAINBINARYSRCPATH}"
+  ${If} ${Errors}
+    Delete "$0"
+    Abort "설치 파일을 풀 수 없습니다. 남은 디스크 공간을 확인해 주세요."
+  ${EndIf}
+  replace_executable:
+    System::Call 'kernel32::MoveFileExW(w r0, w "$INSTDIR\${MAINBINARYNAME}.exe", i 9) i.r1'
+    ${If} $1 = 0
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${PRODUCTNAME}을 설치할 수 없습니다. 다른 창이 열려 있다면 문서를 저장하고 닫은 뒤 다시 시도해 주세요." /SD IDCANCEL IDRETRY replace_executable
+      Delete "$0"
+      Abort "설치를 취소했습니다."
+    ${EndIf}
 
   ; Copy resources
   {{#each resources_dirs}}
@@ -689,10 +701,19 @@ Section Install
     File /a "/oname={{this}}" "{{no-escape @key}}"
   {{/each}}
 
-  ; Create file associations
+  ; Re-registering on every update would overwrite the user's chosen
+  ; application and set our own class as the uninstall backup.
+  ReadRegStr $R9 SHCTX "${UNINSTKEY}" "MainBinaryName"
   {{#each file_associations as |association| ~}}
     {{#each association.ext as |ext| ~}}
-       !insertmacro APP_ASSOCIATE "{{ext}}" "{{or association.name ext}}" "{{association-description association.description ext}}" "$INSTDIR\${MAINBINARYNAME}.exe,0" "Open with ${PRODUCTNAME}" "$INSTDIR\${MAINBINARYNAME}.exe $\"%1$\""
+       ClearErrors
+       ReadRegStr $R0 SHCTX "Software\Classes\.{{ext}}" "{{or association.name ext}}_backup"
+       ${If} ${Errors}
+       ${OrIf} $R9 == ""
+         !insertmacro APP_ASSOCIATE "{{ext}}" "{{or association.name ext}}" "{{association-description association.description ext}}" "$INSTDIR\${MAINBINARYNAME}.exe,0" "Open with ${PRODUCTNAME}" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
+       ${Else}
+         WriteRegStr SHCTX "Software\Classes\\{{or association.name ext}}\shell\open\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
+       ${EndIf}
     {{/each}}
   {{/each}}
 
@@ -808,7 +829,7 @@ Section Uninstall
     !insertmacro NSIS_HOOK_PREUNINSTALL
   !endif
 
-  !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
   ; Delete the app directory and its content from disk
   ; Copy main executable
@@ -827,7 +848,11 @@ Section Uninstall
   ; Delete app associations
   {{#each file_associations as |association| ~}}
     {{#each association.ext as |ext| ~}}
-      !insertmacro APP_UNASSOCIATE "{{ext}}" "{{or association.name ext}}"
+       ReadRegStr $R0 SHCTX "Software\Classes\.{{ext}}" ""
+       ${If} $R0 == "{{or association.name ext}}"
+         !insertmacro APP_UNASSOCIATE "{{ext}}" "{{or association.name ext}}"
+       ${EndIf}
+       DeleteRegValue SHCTX "Software\Classes\.{{ext}}" "{{or association.name ext}}_backup"
     {{/each}}
   {{/each}}
 

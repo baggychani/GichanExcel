@@ -1,5 +1,5 @@
 diff --git a/node_modules/@univerjs/sheets-ui/lib/es/index.js b/node_modules/@univerjs/sheets-ui/lib/es/index.js
-index f7987c3..498913d 100644
+index f7987c3..82f84d2 100644
 --- a/node_modules/@univerjs/sheets-ui/lib/es/index.js
 +++ b/node_modules/@univerjs/sheets-ui/lib/es/index.js
 @@ -6693,7 +6693,12 @@ const MoveSelectionCommand = {
@@ -16,3 +16,23 @@ index f7987c3..498913d 100644
  		const destRange = getCellAtRowCol(next.startRow, next.startColumn, worksheet);
  		if (Rectangle.equals(destRange, startRange)) return false;
  		const unitId = workbook.getUnitId();
+@@ -22813,1 +22818,1 @@ const nameRepeatCheck = useCallback((name) => {
+-		if (((_workbook$getActiveSh = workbook.getActiveSheet()) === null || _workbook$getActiveSh === void 0 ? void 0 : _workbook$getActiveSh.getName()) === name) return false;
++		if (((_workbook$getActiveSh = workbook.getActiveSheet()) === null || _workbook$getActiveSh === void 0 ? void 0 : _workbook$getActiveSh.getName().toLowerCase()) === name.toLowerCase()) return false;
+@@ -29107,8 +29107,16 @@
+ 			}
+ 		}));
+ 	}
++	// gichan patch: idle work must stop with its workbook and skip deleted sheets.
++	dispose() {
++		super.dispose();
++		this._autoHeightTasks = [];
++		if (this._calculateLoopId !== null) cancelIdleCallback(this._calculateLoopId);
++		this._calculateLoopId = null;
++	}
+ 	_loopTask(task) {
+ 		const skeleton = task.skeleton;
++		if (!skeleton._worksheetData) return;
+ 		let result = [];
+ 		let lasts = [];
+ 		if (task.maxTime && task.maxTime + task.startTime <= Date.now()) result = task.ranges;

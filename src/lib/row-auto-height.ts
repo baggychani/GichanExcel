@@ -1,3 +1,4 @@
+import type { IRange } from "@univerjs/core";
 import type { FUniver } from "@univerjs/core/facade";
 
 const MARK_DIRTY_ROW_AUTO_HEIGHT_ID = "sheet.operation.mark-dirty-row-auto-height";
@@ -48,7 +49,15 @@ function markRowsAutoHeight(
     startColumn: 0,
     endColumn: 0,
   }));
+  queueRowAutoHeight(univerAPI, unitId, subUnitId, ranges);
+}
 
+export function queueRowAutoHeight(
+  univerAPI: FUniver,
+  unitId: string,
+  subUnitId: string,
+  ranges: IRange[],
+): void {
   // Undo 스택에 넣지 않고 idle 때 행 전체 기준으로 자동 높이를 다시 잰다.
   // 수식 결과는 mutation만 적용되어 행 높이가 비고,
   // 이후 다른 셀 편집 시 좁은 범위 재계산으로 높이가 갑자기 줄어들 수 있다.

@@ -1,8 +1,8 @@
 diff --git a/node_modules/@univerjs/ui/lib/es/index.js b/node_modules/@univerjs/ui/lib/es/index.js
-index 6c1e55d..9a266b3 100644
+index 6c1e55d..bd5775a 100644
 --- a/node_modules/@univerjs/ui/lib/es/index.js
 +++ b/node_modules/@univerjs/ui/lib/es/index.js
-@@ -1927,6 +1927,16 @@ let ShortcutService = class ShortcutService extends Disposable {
+@@ -1927,6 +1927,17 @@ let ShortcutService = class ShortcutService extends Disposable {
  		});
  	}
  	_resolveKeyboardEvent(e) {
@@ -16,33 +16,277 @@ index 6c1e55d..9a266b3 100644
 +		// previous line). `isComposing` is a standard KeyboardEvent property; keyCode 229 is
 +		// the legacy fallback some IMEs/browsers still report during composition.
 +		if (e.isComposing || e.keyCode === 229) return;
++		if (e.target instanceof Element && e.target.closest("[data-u-context-menu], [data-u-context-menu-submenu]")) return;
  		const candidate = this.dispatch(e);
  		if (candidate) {
  			this._commandService.executeCommand(candidate.id, candidate.staticParameters);
-@@ -4425,6 +4435,7 @@ function ContextMenuMenuItem(props) {
+@@ -4283,8 +4294,32 @@ const contentClassName = "univer-inline-flex univer-items-center univer-gap-2";
+ const menuViewportPadding = 8;
+ const submenuOverlapOffset = 2;
+ const submenuVisualGap = 20;
+-const CONTEXT_MENU_SUBMENU_CLOSE_DELAY = 500;
++const CONTEXT_MENU_SUBMENU_CLOSE_DELAY = 95;
+ const CONTEXT_MENU_SUBMENU_PORTAL_ATTR = "data-u-context-menu-submenu";
++// A diagonal path to a lower option may briefly cross another trigger. Only
++// defer that switch when the pointer trajectory intersects the open panel.
++function movingToSubmenu(from, x, y) {
++	const panel = from?.panel.current;
++	if (!panel || x === from.x) return false;
++	const rect = panel.getBoundingClientRect();
++	const edge = from.x < rect.left ? rect.left : rect.right;
++	const ratio = (edge - from.x) / (x - from.x);
++	const projectedY = from.y + ratio * (y - from.y);
++	return ratio >= 1 && projectedY >= rect.top - 4 && projectedY <= rect.bottom + 4;
++}
++function navigateMenu(event) {
++	if (event.target.closest("input, textarea, [contenteditable=true]")) return;
++	if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
++	const panel = event.target.closest("[data-u-context-menu-submenu]") || event.currentTarget;
++	const buttons = Array.from(panel.querySelectorAll("button:enabled"));
++	if (!buttons.length) return;
++	event.preventDefault();
++	event.stopPropagation();
++	const index = buttons.indexOf(event.target);
++	const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
++		: event.key === "ArrowUp" ? (index <= 0 ? buttons.length - 1 : index - 1) : (index + 1) % buttons.length;
++	buttons[next].focus();
++}
+ function isNonSelectableLabel(label) {
+ 	return typeof label === "object" && (label === null || label === void 0 ? void 0 : label.selectable) === false;
+ }
+@@ -4315,6 +4350,9 @@ function ContextMenuPanel(props) {
+ 	]);
+ 	const submenuPortalContainer = (_layoutService$rootCo = (_layoutService$rootCo2 = layoutService.rootContainerElement) === null || _layoutService$rootCo2 === void 0 || (_layoutService$rootCo2 = _layoutService$rootCo2.ownerDocument) === null || _layoutService$rootCo2 === void 0 ? void 0 : _layoutService$rootCo2.body) !== null && _layoutService$rootCo !== void 0 ? _layoutService$rootCo : typeof document !== "undefined" ? document.body : null;
+ 	useScrollYOverContainer(menuElement, layoutService.rootContainerElement);
++	useLayoutEffect(() => {
++		menuElement?.focus({ preventScroll: true });
++	}, [menuElement, menuSessionVersion]);
+ 	useEffect(() => {
+ 		var _layoutService$rootCo3, _layoutService$rootCo4;
+ 		const defaultView = (_layoutService$rootCo3 = (_layoutService$rootCo4 = layoutService.rootContainerElement) === null || _layoutService$rootCo4 === void 0 || (_layoutService$rootCo4 = _layoutService$rootCo4.ownerDocument) === null || _layoutService$rootCo4 === void 0 ? void 0 : _layoutService$rootCo4.defaultView) !== null && _layoutService$rootCo3 !== void 0 ? _layoutService$rootCo3 : typeof window !== "undefined" ? window : null;
+@@ -4336,6 +4374,9 @@ function ContextMenuPanel(props) {
+ 	if (!menuType) return null;
+ 	return /* @__PURE__ */ jsx("div", {
+ 		ref: setMenuElement,
++		"data-u-context-menu": menuType,
++		tabIndex: -1,
++		onKeyDown: navigateMenu,
+ 		className: clsx("univer-box-border univer-grid univer-min-w-52 univer-max-w-full univer-gap-1 univer-overflow-y-auto univer-overscroll-contain univer-rounded-md univer-bg-white univer-px-2 univer-py-1 univer-text-sm univer-text-gray-900 univer-shadow-md dark:!univer-bg-gray-700 dark:!univer-text-white", borderClassName, scrollbarClassName, className),
+ 		style: { maxHeight: maxMenuHeight },
+ 		onWheel: (event) => event.stopPropagation(),
+@@ -4352,6 +4393,9 @@ function ContextMenuPanel(props) {
+ }
+ function ContextMenuMenu(props) {
+ 	const { menuSchemas, menuSessionVersion, submenuPortalContainer, activeItemIds, hiddenItemIds, onOptionSelect, maxMenuHeight } = props;
++	// Each menu level owns one open branch, including items in different groups.
++	const [openKey, setOpenKey] = useState(null);
++	const pointer = useRef(null);
  	const localeService = useDependency(LocaleService);
- 	const direction = useObservable(localeService.direction$);
- 	const menuManagerService = useDependency(IMenuManagerService);
-+	const commandService = useDependency(ICommandService);
- 	const disabled = useObservable(menuItem.disabled$, false);
- 	const activated = useObservable(menuItem.activated$, false);
- 	const hidden = useObservable(menuItem.hidden$, false);
-@@ -4519,7 +4530,17 @@ function ContextMenuMenuItem(props) {
+ 	const hiddenGroupStates = useContextGroupHiddenStates$1(menuSchemas);
+ 	const visibleSchemas = useMemo(() => {
+@@ -4365,6 +4409,7 @@ function ContextMenuMenu(props) {
+ 		var _menuSchema$children2;
+ 		const hasSeparator = index !== visibleSchemas.length - 1;
+ 		if (menuSchema.item) return /* @__PURE__ */ jsx(ContextMenuMenuItem, {
++			openKey, setOpenKey, pointer,
+ 			menuKey: menuSchema.key,
+ 			menuItem: menuSchema.item,
+ 			menuSessionVersion,
+@@ -4391,6 +4436,7 @@ function ContextMenuMenu(props) {
+ 		if (menuSchema.tiny) return /* @__PURE__ */ jsx("div", {
+ 			className: clsx("univer-flex univer-items-center univer-gap-1 univer-py-1", hasSeparator && borderBottomClassName),
+ 			children: menuSchema.children.map((childSchema) => childSchema.item && /* @__PURE__ */ jsx(ContextMenuMenuItem, {
++				openKey, setOpenKey, pointer,
+ 				menuKey: childSchema.key,
+ 				menuItem: childSchema.item,
+ 				menuSessionVersion,
+@@ -4408,6 +4454,7 @@ function ContextMenuMenu(props) {
+ 				className: "univer-px-2 univer-text-xs univer-font-semibold univer-text-gray-600 dark:!univer-text-gray-300",
+ 				children: localeService.t(menuSchema.title)
+ 			}), menuSchema.children.map((childSchema) => childSchema.item && /* @__PURE__ */ jsx(ContextMenuMenuItem, {
++				openKey, setOpenKey, pointer,
+ 				menuKey: childSchema.key,
+ 				menuItem: childSchema.item,
+ 				menuSessionVersion,
+@@ -4432,7 +4479,12 @@ function ContextMenuMenuItem(props) {
+ 	const selectorItem = menuItem;
+ 	const selectionsFromObservable = useObservable(isObservable(selectorItem.selections) ? selectorItem.selections : void 0);
+ 	const [inputValue, setInputValue] = useState(value);
+-	const [submenuVisible, setSubmenuVisible] = useState(false);
++	const { openKey, setOpenKey, pointer } = props;
++	const submenuVisible = openKey === menuKey;
++	const focusSubmenu = useRef(false);
++	const setSubmenuVisible = useCallback((open) => {
++		setOpenKey((current) => open ? menuKey : current === menuKey ? null : current);
++	}, [menuKey, setOpenKey]);
+ 	const [submenuPosition, setSubmenuPosition] = useState({
+ 		left: 0,
+ 		top: 0
+@@ -4469,19 +4521,34 @@ function ContextMenuMenuItem(props) {
+ 		clearTimeout(submenuCloseTimerRef.current);
+ 		submenuCloseTimerRef.current = null;
+ 	}, []);
+-	const scheduleSubmenuClose = useCallback(() => {
++	const scheduleSubmenuClose = useCallback((nextKey = null, target = null) => {
+ 		clearSubmenuCloseTimer();
+ 		submenuCloseTimerRef.current = setTimeout(() => {
+ 			submenuCloseTimerRef.current = null;
+-			setSubmenuVisible(false);
+-		}, 500);
+-	}, [clearSubmenuCloseTimer]);
++			const next = target?.matches(":hover") ? nextKey : null;
++			setOpenKey(current => current === menuKey ? next : current);
++		}, CONTEXT_MENU_SUBMENU_CLOSE_DELAY);
++	}, [clearSubmenuCloseTimer, menuKey, setOpenKey]);
++	const handleHover = (event) => {
++		if (!event.currentTarget.contains(event.target)) return;
++		clearSubmenuCloseTimer();
++		const next = hasSubmenu && !disabled ? menuKey : null;
++		const { clientX: x, clientY: y } = event;
++		if (openKey !== null && !submenuVisible && movingToSubmenu(pointer.current, x, y)) {
++			pointer.current.defer(next, event.currentTarget);
++			return;
++		}
++		pointer.current = next && { x, y, panel: submenuElementRef, defer: scheduleSubmenuClose };
++		if (next !== openKey) setOpenKey(next);
++	};
+ 	useEffect(() => {
+ 		setInputValue(value);
+ 	}, [value]);
+ 	useEffect(() => () => clearSubmenuCloseTimer(), [clearSubmenuCloseTimer]);
+-	useEffect(() => {
++	useLayoutEffect(() => {
+ 		if (!submenuVisible) {
++			clearSubmenuCloseTimer();
++			focusSubmenu.current = false;
+ 			setSubmenuPositionReady(false);
+ 			return;
+ 		}
+@@ -4503,11 +4570,10 @@ function ContextMenuMenuItem(props) {
+ 			});
+ 			setSubmenuPositionReady(true);
+ 		};
+-		const frameId = window.requestAnimationFrame(updateSubmenuPosition);
++		updateSubmenuPosition();
+ 		window.addEventListener("resize", updateSubmenuPosition);
+ 		window.addEventListener("scroll", updateSubmenuPosition, true);
+ 		return () => {
+-			window.cancelAnimationFrame(frameId);
+ 			window.removeEventListener("resize", updateSubmenuPosition);
+ 			window.removeEventListener("scroll", updateSubmenuPosition, true);
+ 		};
+@@ -4516,6 +4582,12 @@ function ContextMenuMenuItem(props) {
+ 		hasSelectionSubmenu,
+ 		hasSubItemSubmenu
+ 	]);
++	useLayoutEffect(() => {
++		if (submenuPositionReady && focusSubmenu.current) {
++			focusSubmenu.current = false;
++			submenuElementRef.current?.querySelector("button:enabled")?.focus();
++		}
++	}, [submenuPositionReady]);
  	const hiddenById = menuItem.id != null && hiddenItemIds.includes(menuItem.id) || hiddenItemIds.includes(menuKey);
  	if (hidden || hiddenById) return null;
  	const onChange = (v) => {
--		setInputValue(isRealNum(v) && typeof v === "string" ? Number.parseInt(v) : v);
-+		const parsedValue = isRealNum(v) && typeof v === "string" ? Number.parseInt(v) : v;
-+		setInputValue(parsedValue);
-+		// Univer 0.25.1 bug workaround (gichan patch): the number input inside a context
-+		// menu item (e.g. "Set column width") stops click propagation, so pressing Enter
-+		// or clicking the +/- steppers never reaches the row's onClick that actually runs
-+		// the command. Execute the command directly here instead, mirroring how the ribbon
-+		// toolbar's equivalent input (handleSelectionsValueChange) already behaves.
-+		if (!disabled && menuItem.commandId) commandService.executeCommand(menuItem.commandId, {
-+			...menuItem.params,
-+			value: parsedValue
-+		});
- 	};
- 	const onSubmenuOptionSelect = (option) => {
- 		onOptionSelect === null || onOptionSelect === void 0 || onOptionSelect(option);
+@@ -4562,18 +4634,12 @@ function ContextMenuMenuItem(props) {
+ 	return /* @__PURE__ */ jsxs("div", {
+ 		ref: menuItemElementRef,
+ 		className: "univer-relative",
+-		onMouseEnter: () => {
+-			clearSubmenuCloseTimer();
+-			if (hasSubmenu && !disabled) {
+-				setSubmenuPositionReady(false);
+-				setSubmenuVisible(true);
+-			}
+-		},
++		onMouseEnter: handleHover,
++		onMouseMove: handleHover,
+ 		onMouseLeave: (event) => {
+-			if (hasSubmenu) {
+-				var _submenuElementRef$cu;
++			if (submenuVisible) {
+ 				const nextTarget = event.relatedTarget;
+-				if (nextTarget && ((_submenuElementRef$cu = submenuElementRef.current) === null || _submenuElementRef$cu === void 0 ? void 0 : _submenuElementRef$cu.contains(nextTarget))) return;
++				if (nextTarget instanceof Node && submenuElementRef.current?.contains(nextTarget)) return;
+ 				scheduleSubmenuClose();
+ 			}
+ 		},
+@@ -4585,6 +4651,22 @@ function ContextMenuMenuItem(props) {
+ 			type: "button",
+ 			className: interactiveItemClassName,
+ 			disabled,
++			"aria-expanded": hasSubmenu ? submenuVisible : void 0,
++			onFocus: () => {
++				if (!submenuVisible) setOpenKey(null);
++			},
++			onKeyDown: (event) => {
++				if (!hasSubmenu) return;
++				if (event.key !== "ArrowRight" && (canExecuteItem || !["Enter", " "].includes(event.key))) return;
++				event.preventDefault();
++				event.stopPropagation();
++				clearSubmenuCloseTimer();
++				if (submenuPositionReady) submenuElementRef.current?.querySelector("button:enabled")?.focus();
++				else {
++					focusSubmenu.current = true;
++					setSubmenuVisible(true);
++				}
++			},
+ 			title: compact && typeof menuItem.tooltip === "string" ? localeService.t(menuItem.tooltip) : void 0,
+ 			onClick: () => {
+ 				clearSubmenuCloseTimer();
+@@ -4600,7 +4682,6 @@ function ContextMenuMenuItem(props) {
+ 						});
+ 						return;
+ 					}
+-					setSubmenuPositionReady(false);
+ 					setSubmenuVisible(true);
+ 					return;
+ 				}
+@@ -4631,10 +4712,16 @@ function ContextMenuMenuItem(props) {
+ 				pointerEvents: submenuPositionReady ? "auto" : "none"
+ 			},
+ 			onMouseEnter: clearSubmenuCloseTimer,
++			onKeyDown: (event) => {
++				if (event.key !== "ArrowLeft" || event.target.closest("input, textarea, [contenteditable=true]")) return;
++				event.preventDefault();
++				event.stopPropagation();
++				setSubmenuVisible(false);
++				menuItemElementRef.current?.querySelector("button")?.focus();
++			},
+ 			onMouseLeave: (event) => {
+-				var _menuItemElementRef$c;
+ 				const nextTarget = event.relatedTarget;
+-				if (nextTarget && ((_menuItemElementRef$c = menuItemElementRef.current) === null || _menuItemElementRef$c === void 0 ? void 0 : _menuItemElementRef$c.contains(nextTarget))) return;
++				if (nextTarget instanceof Node && menuItemElementRef.current?.contains(nextTarget)) return;
+ 				scheduleSubmenuClose();
+ 			},
+ 			onWheel: (event) => event.stopPropagation(),
+@@ -4737,6 +4824,7 @@ function useContextGroupHiddenStates$1(menuSchemas) {
+ //#region src/views/components/context-menu/AnchoredContextMenu.tsx
+ function AnchoredContextMenu(props) {
+ 	const { hostId, visible, anchorRect, menuType, anchorVertical = "bottom", menuOffset = 0, onRequestClose, onOptionSelect } = props;
++	const layoutService = useDependency(ILayoutService);
+ 	const contentRef = useRef(null);
+ 	const contextMenuHostService = useDependency(IContextMenuHostService);
+ 	const onRequestCloseRef = useRef(onRequestClose);
+@@ -4779,7 +4867,10 @@ function AnchoredContextMenu(props) {
+ 			if (contentRef.current && !contentRef.current.contains(event.target)) onRequestCloseRef.current();
+ 		};
+ 		const handleEscape = (event) => {
+-			if (event.key === "Escape") onRequestCloseRef.current();
++			if (event.key !== "Escape") return;
++			event.preventDefault();
++			onRequestCloseRef.current();
++			layoutService.focus();
+ 		};
+ 		const handleWheel = (event) => {
+ 			var _contentRef$current;
+@@ -4823,7 +4914,7 @@ function AnchoredContextMenu(props) {
+ 		placementY: anchorVertical === "top" ? "above" : "below",
+ 		children: /* @__PURE__ */ jsx("section", {
+ 			ref: contentRef,
+-			children: menuType && /* @__PURE__ */ jsx(ContextMenuPanel, {
++			children: visible && menuType && /* @__PURE__ */ jsx(ContextMenuPanel, {
+ 				menuType,
+ 				menuSessionVersion: menuSessionVersionRef.current,
+ 				onOptionSelect

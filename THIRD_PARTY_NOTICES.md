@@ -9,7 +9,9 @@ Primary materials:
 - Vite: MIT
 - Univer open-source packages: Apache-2.0
 - `xlsx`: Apache-2.0
-- `@mertdeveci55/univer-import-export`: MIT
+- ExcelJS: MIT
+- `@progress/jszip-esm`: MIT
+- Pretendard Variable: SIL Open Font License 1.1, [license](public/Pretendard-LICENSE.txt)
 
 Additional transitive dependencies are recorded in `package-lock.json` and
 `src-tauri/Cargo.lock`.

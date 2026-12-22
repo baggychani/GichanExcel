@@ -6,8 +6,71 @@ import {
   TextDecoration,
   VerticalAlign,
   WrapStrategy,
+  numfmt,
   type IStyleData,
+  type IWorksheetData,
 } from "@univerjs/core";
+
+// Excel 전용 함수 접두어는 계산할 때만 제거합니다. 따옴표 안의 문자열과
+// 시트 이름은 바꾸지 않고, 원본 수식은 xf에 보관합니다.
+export function formulaForUniver(formula: string): string {
+  if (!/_xlfn\./i.test(formula)) return formula;
+  return formula.replace(
+    /"(?:[^"]|"")*"|'(?:[^']|'')*'|\b_xlfn\.(?:_xlws\.)?(?=[\w.]+\()/gi,
+    (token) => token.startsWith("_") ? "" : token,
+  );
+}
+
+// Excel 2010 이후 함수는 파일에 _xlfn. 접두어가 있어야 인식됩니다.
+// 목록: MS-XLSX future functions (NETWORKDAYS.INTL 등 접두어가 없는 함수는 제외)
+const PREFIXED_FUNCTIONS = new Set(`
+ACOT ACOTH AGGREGATE ANCHORARRAY ARABIC ARRAYTOTEXT BASE BETA.DIST BETA.INV BINOM.DIST
+BINOM.DIST.RANGE BINOM.INV BITAND BITLSHIFT BITOR BITRSHIFT BITXOR BYCOL BYROW CEILING.MATH
+CEILING.PRECISE CHISQ.DIST CHISQ.DIST.RT CHISQ.INV CHISQ.INV.RT CHISQ.TEST CHOOSECOLS CHOOSEROWS
+COMBINA CONCAT CONFIDENCE.NORM CONFIDENCE.T COT COTH COVARIANCE.P COVARIANCE.S CSC CSCH DAYS
+DECIMAL DETECTLANGUAGE DROP ENCODEURL ERF.PRECISE ERFC.PRECISE EXPAND EXPON.DIST F.DIST F.DIST.RT
+F.INV F.INV.RT F.TEST FILTER FILTERXML FLOOR.MATH FLOOR.PRECISE FORECAST.ETS FORECAST.ETS.CONFINT
+FORECAST.ETS.SEASONALITY FORECAST.ETS.STAT FORECAST.LINEAR FORMULATEXT GAMMA GAMMA.DIST GAMMA.INV
+GAMMALN.PRECISE GAUSS GROUPBY HSTACK HYPGEOM.DIST IFNA IFS IMAGE IMCOSH IMCOT IMCSC IMCSCH
+IMPORTCSV IMPORTTEXT IMSEC IMSECH IMSINH IMTAN ISFORMULA ISOMITTED ISOWEEKNUM LAMBDA LET
+LOGNORM.DIST LOGNORM.INV MAKEARRAY MAP MAXIFS MINIFS MODE.MULT MODE.SNGL MUNIT NEGBINOM.DIST
+NORM.DIST NORM.INV NORM.S.DIST NORM.S.INV NUMBERVALUE PDURATION PERCENTILE.EXC PERCENTILE.INC
+PERCENTOF PERCENTRANK.EXC PERCENTRANK.INC PERMUTATIONA PHI PIVOTBY POISSON.DIST QUARTILE.EXC
+QUARTILE.INC QUERYSTRING RANDARRAY RANK.AVG RANK.EQ REDUCE REGEXEXTRACT REGEXREPLACE REGEXTEST RRI
+SCAN SEC SECH SEQUENCE SHEET SHEETS SINGLE SKEW.P SORT SORTBY STDEV.P STDEV.S STOCKHISTORY SWITCH
+T.DIST T.DIST.2T T.DIST.RT T.INV T.INV.2T T.TEST TAKE TEXTAFTER TEXTBEFORE TEXTJOIN TEXTSPLIT TOCOL
+TOROW TRANSLATE TRIMRANGE UNICHAR UNICODE UNIQUE VALUETOTEXT VAR.P VAR.S VSTACK WEBSERVICE
+WEIBULL.DIST WRAPCOLS WRAPROWS XLOOKUP XMATCH XOR Z.TEST`.trim().split(/\s+/));
+
+// formulaForUniver의 반대입니다. 문자열, 시트 이름, 대괄호 안의 표 열 이름은 바꾸지 않습니다.
+export function formulaForExcel(formula: string): string {
+  // LET과 LAMBDA는 변수에도 _xlpm.이 필요합니다. 변수에 접두어가 없는데
+  // 함수에만 붙이면 잘못된 수식이 되므로 원본에서 온 경우에만 복원합니다.
+  const hasParameters = /_xlpm\./i.test(formula);
+  return formula.replace(
+    /"(?:[^"]|"")*"|'(?:[^']|'')*'|\[[^\]]*\]|(?<![\p{L}\p{N}_.])[A-Z][A-Z0-9.]*(?=\s*\()/giu,
+    (token) => {
+      const name = token.toUpperCase();
+      if (!PREFIXED_FUNCTIONS.has(name)) return token;
+      if ((name === "LET" || name === "LAMBDA") && !hasParameters) return token;
+      return `_xlfn.${name === "FILTER" || name === "SORT" ? "_xlws." : ""}${token}`;
+    },
+  );
+}
+
+// Univer는 1900년 기준 일련번호를 사용합니다. 1904년 통합 문서에서도
+// 시각이나 경과 시간([h]:mm 등)만 표시하는 값은 그대로 둡니다.
+export function date1904Offset(pattern: string | null | undefined): number {
+  if (!pattern) {
+    return 0;
+  }
+  try {
+    const { year, month, day, hours, minutes, seconds } = numfmt.getFormatDateInfo(pattern);
+    return year || day || (month && !hours && !minutes && !seconds) ? 1462 : 0;
+  } catch {
+    return 0;
+  }
+}
 
 export const BUILT_IN_NUMBER_FORMATS: Record<number, string> = {
   0: "General",
@@ -111,11 +174,82 @@ export type OpenXmlStyleInfo = {
   zip: JSZip;
   styles: IStyleData[];
   sheetPathsByName: Map<string, string>;
+  saveWarnings: Set<string>;
 };
 
 export type OpenXmlSheetInfo = {
   cellStylesByRef: Map<string, IStyleData>;
+  view: Partial<Pick<IWorksheetData, "freeze" | "showGridlines" | "rightToLeft">>;
 };
+
+// 현재 저장기는 통합 문서를 새로 만들기 때문에 복사되지 않는 요소가 있습니다.
+// 압축을 풀지 않고 파일 목록만 검사한 뒤 이미 읽는 XML에서 나머지를 찾습니다.
+const WORKBOOK_PART_WARNINGS: Array<[RegExp, string]> = [
+  [/^xl\/charts?\//i, "차트"],
+  [/^xl\/media\//i, "그림"],
+  [/^xl\/(?:pivotTables|pivotCache)\//i, "피벗 테이블"],
+  [/^xl\/tables\//i, "표"],
+  [/^xl\/vbaProject\.bin$/i, "VBA 매크로"],
+  [/^xl\/externalLinks\//i, "외부 통합 문서 연결"],
+  [/^xl\/(?:connections\.xml|queryTables\/)/i, "외부 데이터 연결"],
+  [/^xl\/(?:comments\d*\.xml|threadedComments\/)/i, "메모 및 댓글"],
+  [/^xl\/(?:embeddings|activeX)\//i, "삽입된 개체"],
+  [/^_xmlsignatures\//i, "전자 서명"],
+];
+
+const SHEET_TAG_WARNINGS = new Map([
+  ["conditionalFormatting", "조건부 서식"],
+  ["dataValidations", "데이터 유효성 검사"],
+  ["sheetProtection", "시트 보호"],
+  ["autoFilter", "자동 필터"],
+  ["hyperlinks", "하이퍼링크"],
+  ["headerFooter", "머리글 및 바닥글"],
+  ["rowBreaks", "페이지 나누기"],
+  ["colBreaks", "페이지 나누기"],
+  ["sparklineGroups", "스파크라인"],
+]);
+
+function workbookPartWarnings(zip: JSZip): Set<string> {
+  const warnings = new Set<string>();
+  let hasDrawing = false;
+  zip.forEach((path, entry) => {
+    if (entry.dir) return;
+    if (/^xl\/drawings\/drawing\d*\.xml$/i.test(path)) hasDrawing = true;
+    for (const [pattern, label] of WORKBOOK_PART_WARNINGS) {
+      if (pattern.test(path)) warnings.add(label);
+    }
+  });
+  if (hasDrawing && !warnings.has("그림") && !warnings.has("차트")) warnings.add("도형");
+  return warnings;
+}
+
+function readSheetViewTag(
+  view: OpenXmlSheetInfo["view"],
+  tag: string,
+  attrs: string,
+  warnings: Set<string>,
+): void {
+  if (tag === "sheetView") {
+    if (/\bshowGridLines=["'](?:0|false)["']/.test(attrs)) view.showGridlines = BooleanNumber.FALSE;
+    if (/\brightToLeft=["'](?:1|true)["']/.test(attrs)) view.rightToLeft = BooleanNumber.TRUE;
+  } else if (tag === "pane") {
+    const xSplit = Number(/\bxSplit=["'](\d+)["']/.exec(attrs)?.[1] ?? 0);
+    const ySplit = Number(/\bySplit=["'](\d+)["']/.exec(attrs)?.[1] ?? 0);
+    if (/\bstate=["']frozen(?:Split)?["']/.test(attrs) && xSplit < 16384 && ySplit < 1048576) {
+      view.freeze = { xSplit, ySplit, startColumn: xSplit || -1, startRow: ySplit || -1 };
+    } else {
+      warnings.add("창 나누기");
+    }
+  } else if (tag === "pageSetup") {
+    // ExcelJS가 기본적으로 쓰는 세로 방향·100% 배율에는 경고하지 않습니다.
+    if (/\b(?:orientation=["']landscape|paperSize=|scale=["'](?!100["']))/.test(attrs)) {
+      warnings.add("인쇄 설정");
+    }
+  } else {
+    const warning = SHEET_TAG_WARNINGS.get(tag);
+    if (warning) warnings.add(warning);
+  }
+}
 
 function childElements(element: Element, localName?: string): Element[] {
   return Array.from(element.children).filter(
@@ -196,12 +330,13 @@ function parseColor(element: Element | null, themeColors: string[]): string | nu
     return rgb;
   }
 
-  const indexed = Number(element.getAttribute("indexed"));
+  // Number(null)은 0이므로 속성이 없을 때 색인 0(검정)을 선택하지 않도록 합니다.
+  const indexed = Number(element.getAttribute("indexed") ?? NaN);
   if (Number.isInteger(indexed) && INDEXED_COLORS[indexed]) {
     return INDEXED_COLORS[indexed];
   }
 
-  const themeIndex = Number(element.getAttribute("theme"));
+  const themeIndex = Number(element.getAttribute("theme") ?? NaN);
   if (Number.isInteger(themeIndex) && themeColors[themeIndex]) {
     const tint = Number(element.getAttribute("tint") ?? "0");
     return applyTint(themeColors[themeIndex], tint);
@@ -223,14 +358,12 @@ function parseThemeColors(themeXml: string | null): string[] {
     return [];
   }
 
-  // OOXML theme 인덱스는 clrScheme XML 자식 순서와 다릅니다.
-  // theme="0" = dk1, theme="1" = lt1 ... (ECMA-376 ST_ThemeColor)
-  // XML에는 보통 lt1, dk1, lt2, dk2 순으로 나오므로 이름→인덱스 매핑이 필요합니다.
+  // 스프레드시트 색인 순서로 테마의 배경색(lt)과 글자색(dk)을 매핑합니다.
   const themeKeysByIndex = [
-    "dk1",
     "lt1",
-    "dk2",
+    "dk1",
     "lt2",
+    "dk2",
     "accent1",
     "accent2",
     "accent3",
@@ -480,6 +613,7 @@ export async function readOpenXmlStyleInfo(buffer: ArrayBuffer): Promise<OpenXml
     const styles = parseOpenXmlStyles(stylesXml, themeColors);
     const workbookDoc = parseXml(workbookXml);
     const relsDoc = parseXml(relsXml);
+    const saveWarnings = workbookPartWarnings(zip);
     const targetsById = new Map<string, string>();
     const sheetPathsByName = new Map<string, string>();
 
@@ -496,6 +630,12 @@ export async function readOpenXmlStyleInfo(buffer: ArrayBuffer): Promise<OpenXml
     });
 
     Array.from(workbookDoc.getElementsByTagName("*")).forEach((sheet) => {
+      if (sheet.localName === "workbookProtection") saveWarnings.add("통합 문서 보호");
+      if (sheet.localName === "definedName") {
+        const name = sheet.getAttribute("name");
+        if (name?.startsWith("_xlnm.Print_")) saveWarnings.add("인쇄 영역 및 제목");
+        else if (name !== "_xlnm._FilterDatabase") saveWarnings.add("정의된 이름");
+      }
       if (sheet.localName !== "sheet") {
         return;
       }
@@ -513,7 +653,7 @@ export async function readOpenXmlStyleInfo(buffer: ArrayBuffer): Promise<OpenXml
       }
     });
 
-    return { zip, styles, sheetPathsByName };
+    return { zip, styles, sheetPathsByName, saveWarnings };
   } catch (error) {
     console.warn("Failed to read XLSX workbook style metadata.", error);
     return null;
@@ -523,6 +663,7 @@ export async function readOpenXmlStyleInfo(buffer: ArrayBuffer): Promise<OpenXml
 export async function readOpenXmlSheetInfo(
   styleInfo: OpenXmlStyleInfo | null,
   sheetName: string,
+  files?: Record<string, { content?: Uint8Array }>,
 ): Promise<OpenXmlSheetInfo | null> {
   if (!styleInfo) {
     return null;
@@ -534,29 +675,36 @@ export async function readOpenXmlSheetInfo(
       return null;
     }
 
-    const sheetXml = await styleInfo.zip.file(sheetPath)?.async("text");
+    // SheetJS가 이미 풀어 둔 시트 XML을 재사용합니다. 형식이 다르면 원래 ZIP으로 읽습니다.
+    const bytes = files?.[sheetPath]?.content;
+    const sheetXml = bytes instanceof Uint8Array
+      ? new TextDecoder().decode(bytes)
+      : await styleInfo.zip.file(sheetPath)?.async("text");
     if (!sheetXml) {
       return null;
     }
 
-    // 큰 시트는 전체 DOM 순회 대신 sheetData 셀만 정규식으로 훑습니다.
-    // (스타일 인덱스만 필요하므로 값/수식 XML은 파싱하지 않습니다.)
+    // 큰 시트는 전체 DOM을 만들지 않고 필요한 시작 태그만 한 번 훑습니다.
     const cellStylesByRef = new Map<string, IStyleData>();
-    const cellTagPattern = /<c\b([^>]*)\/?>/g;
-    let match: RegExpExecArray | null = cellTagPattern.exec(sheetXml);
-    while (match) {
-      const attrs = match[1] ?? "";
-      const ref = /\br="([^"]+)"/.exec(attrs)?.[1];
-      const styleIndexText = /\bs="([^"]+)"/.exec(attrs)?.[1];
-      const styleIndex = styleIndexText === undefined ? NaN : Number(styleIndexText);
+    const view: OpenXmlSheetInfo["view"] = {};
+    const tags = ["c", "sheetView", "pane", "pageSetup", ...SHEET_TAG_WARNINGS.keys()].join("|");
+    const tagPattern = new RegExp(`<(?:[\\w.-]+:)?(${tags})\\b([^>]*)>`, "g");
+    for (const [, tag, attrs] of sheetXml.matchAll(tagPattern)) {
+      if (tag !== "c") {
+        readSheetViewTag(view, tag, attrs, styleInfo.saveWarnings);
+        continue;
+      }
+      const styleIndexText = /\bs=["']([^"']+)["']/.exec(attrs)?.[1];
+      if (styleIndexText === undefined) continue;
+      const ref = /\br=["']([^"']+)["']/.exec(attrs)?.[1];
+      const styleIndex = Number(styleIndexText);
       const style = Number.isInteger(styleIndex) ? styleInfo.styles[styleIndex] : undefined;
       if (ref && style && !isStyleEmpty(style)) {
         cellStylesByRef.set(ref, style);
       }
-      match = cellTagPattern.exec(sheetXml);
     }
 
-    return { cellStylesByRef };
+    return { cellStylesByRef, view };
   } catch (error) {
     console.warn(`Failed to read XLSX sheet style metadata for "${sheetName}".`, error);
     return null;

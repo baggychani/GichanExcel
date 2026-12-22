@@ -1,20 +1,14 @@
-import LuckyExcel from "@mertdeveci55/univer-import-export";
-import {
-  CellValueType,
-  LocaleType,
-  mergeWorksheetSnapshotWithDefault,
-  type ICellData,
-  type IWorkbookData,
-} from "@univerjs/core";
+import type { IWorkbookData } from "@univerjs/core";
 import type { FUniver } from "@univerjs/core/facade";
 import { invoke } from "@tauri-apps/api/core";
 import { BaseDirectory } from "@tauri-apps/api/path";
 import { confirm, open, save } from "@tauri-apps/plugin-dialog";
-import { exists, readFile, readTextFile, remove, writeFile, writeTextFile } from "@tauri-apps/plugin-fs";
-import { applySheetDefaults } from "../setup-univer";
-import { UNIVER_MODEL_VERSION } from "./workbook-constants";
-import { exportWorkbookToXlsx } from "./xlsx-export";
-import { importExcelWithSheetJs, workbookPreservesImportedLayout } from "./xlsx-import";
+import { exists, readFile, readTextFile, remove, writeTextFile } from "@tauri-apps/plugin-fs";
+import { queueRowAutoHeight } from "./row-auto-height";
+import { IMPORTED_LAYOUT_CUSTOM_KEY } from "./workbook-constants";
+import { exportDelimited, importDelimited } from "./delimited";
+import { APP_NAME } from "./version";
+import { documentPathKey } from "./document-path";
 
 const OPEN_SPREADSHEET_FILTERS = [
   {
@@ -55,11 +49,13 @@ const TEXT_FORMAT_EXTENSIONS = new Set(["csv", "tsv", "txt"]);
 export interface DocumentState {
   path: string | null;
   dirty: boolean;
+  exportedSheetOnly?: boolean;
 }
 
 function getExtension(path: string): string {
-  const index = path.lastIndexOf(".");
-  return index >= 0 ? path.slice(index + 1).toLowerCase() : "";
+  const name = getFileName(path);
+  const index = name.lastIndexOf(".");
+  return index >= 0 ? name.slice(index + 1).toLowerCase() : "";
 }
 
 export function getFileName(path: string): string {
@@ -97,255 +93,84 @@ async function pathToFile(path: string): Promise<File> {
 export function loadWorkbookData(
   univerAPI: FUniver,
   workbookData: IWorkbookData,
+  fromRecovery = false,
 ): void {
   const activeWorkbook = univerAPI.getActiveWorkbook();
+  const previous = activeWorkbook?.save();
   if (activeWorkbook) {
     univerAPI.disposeUnit(activeWorkbook.getId());
   }
 
-  univerAPI.createWorkbook(workbookData);
-  // 가져온 통합 문서는 원본 레이아웃을 갖고 있으므로 건드리지 않고,
-  // 일반 텍스트로 만든 통합 문서에만 앱 기본 행/열 값을 적용합니다.
-  if (!workbookPreservesImportedLayout(workbookData)) {
-    applySheetDefaults(univerAPI);
+  try {
+    const workbook = univerAPI.createWorkbook(workbookData);
+    if (!fromRecovery && !workbookData.custom?.[IMPORTED_LAYOUT_CUSTOM_KEY]) {
+      // 텍스트 파일의 줄바꿈 높이를 한 번에 예약합니다. 사용자 편집 이력은 비워 둡니다.
+      const sheet = workbook.getActiveSheet();
+      const range = sheet.getDataRange()?.getRange();
+      if (range) queueRowAutoHeight(univerAPI, workbook.getId(), sheet.getSheetId(), [range]);
+    }
+    univerAPI.getFormula().executeCalculation();
+  } catch (error) {
+    const partial = univerAPI.getActiveWorkbook();
+    if (partial) univerAPI.disposeUnit(partial.getId());
+    if (previous) univerAPI.createWorkbook(previous);
+    throw error;
   }
-  univerAPI.getFormula().executeCalculation();
 }
 
-function parseDelimitedText(text: string, delimiter: string): string[][] {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let value = "";
-  let quoted = false;
-
-  for (let index = 0; index < text.length; index += 1) {
-    const char = text[index];
-    const next = text[index + 1];
-
-    if (char === "\"") {
-      if (quoted && next === "\"") {
-        value += "\"";
-        index += 1;
-      } else {
-        quoted = !quoted;
-      }
-      continue;
-    }
-
-    if (!quoted && char === delimiter) {
-      row.push(value);
-      value = "";
-      continue;
-    }
-
-    if (!quoted && (char === "\n" || char === "\r")) {
-      row.push(value);
-      rows.push(row);
-      row = [];
-      value = "";
-      if (char === "\r" && next === "\n") {
-        index += 1;
-      }
-      continue;
-    }
-
-    value += char;
-  }
-
-  row.push(value);
-  if (row.some((cell) => cell.length > 0) || rows.length === 0) {
-    rows.push(row);
-  }
-
-  return rows;
-}
-
-function delimitedTextToWorkbookData(
-  text: string,
-  delimiter: string,
-  name: string,
-): IWorkbookData {
-  const rows = parseDelimitedText(text, delimiter);
-  const workbookId = crypto.randomUUID();
-  const sheetId = crypto.randomUUID();
-  const columnCount = Math.max(1, ...rows.map((row) => row.length));
-  const cellData: IWorkbookData["sheets"][string]["cellData"] = {};
-
-  rows.forEach((row, rowIndex) => {
-    row.forEach((cell, columnIndex) => {
-      if (!cell) {
-        return;
-      }
-
-      cellData[rowIndex] ??= {};
-      cellData[rowIndex][columnIndex] = {
-        v: cell,
-        t: CellValueType.STRING,
-      };
-    });
-  });
-
-  return {
-    id: workbookId,
-    name,
-    appVersion: UNIVER_MODEL_VERSION,
-    locale: LocaleType.KO_KR,
-    styles: {},
-    sheetOrder: [sheetId],
-    sheets: {
-      [sheetId]: mergeWorksheetSnapshotWithDefault({
-        id: sheetId,
-        name,
-        rowCount: Math.max(100, rows.length),
-        columnCount: Math.max(26, columnCount),
-        cellData,
-      }),
-    },
-  };
-}
-
-function importFile(file: File): Promise<IWorkbookData> {
+async function importFile(file: File): Promise<IWorkbookData> {
   const ext = getExtension(file.name);
-
-  return new Promise((resolve, reject) => {
-    if (ext === "tsv" || ext === "txt") {
-      file
-        .text()
-        .then((text) =>
-          resolve(delimitedTextToWorkbookData(text, "\t", getFileName(file.name))),
-        )
-        .catch(reject);
-      return;
-    }
-
-    if (ext === "csv") {
-      LuckyExcel.transformCsvToUniver(
-        file,
-        (workbookData: IWorkbookData) => resolve(workbookData),
-        (error: Error) => reject(error),
-      );
-      return;
-    }
-
-    importExcelWithSheetJs(file).then(resolve).catch(reject);
-  });
-}
-
-function getCellText(snapshot: IWorkbookData, sheetId: string, row: number, column: number): string {
-  const cell = snapshot.sheets[sheetId]?.cellData?.[row]?.[column];
-  const value = cell?.v ?? "";
-  return String(value);
-}
-
-function hasDelimitedExportContent(cell: ICellData | null | undefined): boolean {
-  if (!cell) {
-    return false;
+  if (TEXT_FORMAT_EXTENSIONS.has(ext)) {
+    return importDelimited(
+      new Uint8Array(await file.arrayBuffer()),
+      ext === "csv" ? "," : "\t",
+      file.name,
+    );
   }
-
-  if (typeof cell.f === "string" && cell.f.length > 0) {
-    return true;
-  }
-
-  if (cell.v === undefined || cell.v === null) {
-    return false;
-  }
-
-  return typeof cell.v === "string" ? cell.v.length > 0 : true;
-}
-
-function escapeDelimitedValue(value: string, delimiter: string): string {
-  if (
-    value.includes("\"") ||
-    value.includes("\n") ||
-    value.includes("\r") ||
-    value.includes(delimiter)
-  ) {
-    return `"${value.replace(/"/g, "\"\"")}"`;
-  }
-
-  return value;
-}
-
-function exportDelimitedText(snapshot: IWorkbookData, delimiter: string): string {
-  const sheetId = snapshot.sheetOrder[0];
-  const sheet = snapshot.sheets[sheetId];
-  const cellData = sheet?.cellData ?? {};
-  let maxRow = -1;
-  let maxColumn = -1;
-
-  Object.entries(cellData).forEach(([rowIndexText, rowCells]) => {
-    const rowIndex = Number(rowIndexText);
-    if (!Number.isInteger(rowIndex) || rowIndex < 0 || !rowCells) {
-      return;
-    }
-
-    Object.entries(rowCells).forEach(([columnIndexText, cell]) => {
-      const columnIndex = Number(columnIndexText);
-      if (
-        !Number.isInteger(columnIndex) ||
-        columnIndex < 0 ||
-        !hasDelimitedExportContent(cell as ICellData | null | undefined)
-      ) {
-        return;
-      }
-
-      maxRow = Math.max(maxRow, rowIndex);
-      maxColumn = Math.max(maxColumn, columnIndex);
-    });
-  });
-
-  if (maxRow < 0 || maxColumn < 0) {
-    return "";
-  }
-
-  const rows: string[] = [];
-  for (let row = 0; row <= maxRow; row += 1) {
-    const values: string[] = [];
-    for (let column = 0; column <= maxColumn; column += 1) {
-      values.push(escapeDelimitedValue(getCellText(snapshot, sheetId, row, column), delimiter));
-    }
-    rows.push(values.join(delimiter));
-  }
-
-  return rows.join("\r\n");
-}
-
-async function exportToBuffer(
-  snapshot: IWorkbookData,
-  ext: "xlsx" | "csv" | "tsv",
-): Promise<ArrayBuffer | Uint8Array | string> {
-  if (ext === "tsv") {
-    return exportDelimitedText(snapshot, "\t");
-  }
-
-  if (ext === "csv") {
-    return exportDelimitedText(snapshot, ",");
-  }
-
-  return exportWorkbookToXlsx(snapshot);
+  const { importExcelWithSheetJs } = await import("./xlsx-import");
+  return importExcelWithSheetJs(file);
 }
 
 function normalizeSavePath(path: string): string {
   return getExtension(path) ? path : `${path}.xlsx`;
 }
 
-async function writeSnapshot(path: string, snapshot: IWorkbookData): Promise<void> {
+async function writeSnapshot(
+  path: string,
+  snapshot: IWorkbookData,
+  activeSheetId: string,
+): Promise<void> {
   const ext = getExtension(path);
-  if (ext === "xls") {
-    throw new Error("구형 .xls 저장은 지원하지 않습니다. .xlsx로 저장해 주세요.");
+  let bytes: Uint8Array;
+  if (TEXT_FORMAT_EXTENSIONS.has(ext)) {
+    const sheet = snapshot.sheets[activeSheetId];
+    if (!sheet) throw new Error("저장할 시트를 찾을 수 없습니다.");
+    const skipped = snapshot.sheetOrder.length - 1;
+    const accepted = await confirm(
+      `‘${sheet.name}’ 시트의 값만 ${ext.toUpperCase()} 파일로 저장합니다.\n` +
+        (skipped > 0 ? `나머지 ${skipped}개 시트는 저장되지 않습니다.\n` : "") +
+        "수식과 서식을 유지하려면 취소한 뒤 Excel 통합 문서(.xlsx)로 저장해 주세요.\n\n" +
+        "텍스트는 한글을 읽을 수 있도록 UTF-8(BOM)으로 저장합니다.",
+      {
+        title: "텍스트 형식으로 저장",
+        kind: "warning",
+        okLabel: "현재 시트만 저장",
+        cancelLabel: "취소",
+      },
+    );
+    if (!accepted) throw new Error("cancelled");
+    bytes = exportDelimited(snapshot, activeSheetId, ext === "csv" ? "," : "\t");
+  } else if (ext === "xlsx") {
+    const { exportWorkbookToXlsx } = await import("./xlsx-export");
+    bytes = await exportWorkbookToXlsx(snapshot);
+  } else {
+    throw new Error("지원하지 않는 저장 형식입니다. .xlsx, .csv, .tsv 또는 .txt를 선택해 주세요.");
   }
 
-  const exportExt = ext === "csv" ? "csv" : ext === "tsv" || ext === "txt" ? "tsv" : "xlsx";
-  const payload = await exportToBuffer(snapshot, exportExt);
   await allowDocumentPath(path);
-
-  if (typeof payload === "string") {
-    await writeFile(path, new TextEncoder().encode(payload));
-    return;
-  }
-
-  const bytes = payload instanceof Uint8Array ? payload : new Uint8Array(payload);
-  await writeFile(path, bytes);
+  await invoke("write_document", bytes, {
+    headers: { "x-document-path": encodeURIComponent(path) },
+  });
 }
 
 export async function openSpreadsheet(
@@ -367,66 +192,74 @@ export async function openSpreadsheet(
   return { path: selected, dirty: false };
 }
 
-export async function saveSpreadsheet(
+async function saveDocument(
   univerAPI: FUniver,
   currentPath: string | null,
+  saveAs: boolean,
+  preparedSnapshot?: IWorkbookData,
 ): Promise<DocumentState> {
   const workbook = univerAPI.getActiveWorkbook();
-  if (!workbook) {
-    throw new Error("열린 통합 문서가 없습니다.");
-  }
+  if (!workbook) throw new Error("열린 통합 문서가 없습니다.");
 
-  const snapshot = workbook.save();
-
-  if (!currentPath) {
-    return saveSpreadsheetAs(univerAPI, currentPath);
-  }
-
-  await writeSnapshot(currentPath, snapshot);
-  return { path: currentPath, dirty: false };
-}
-
-export async function saveSpreadsheetAs(
-  univerAPI: FUniver,
-  currentPath: string | null,
-): Promise<DocumentState> {
-  const workbook = univerAPI.getActiveWorkbook();
-  if (!workbook) {
-    throw new Error("열린 통합 문서가 없습니다.");
-  }
-
-  // Excel과 같이: 이미 저장된 파일이면 현재 이름을 기본값으로 둡니다.
-  const selected = await save({
-    filters: SAVE_SPREADSHEET_FILTERS,
-    defaultPath: currentPath ? getFileName(currentPath) : "새 통합문서.xlsx",
-  });
-
-  if (!selected) {
-    throw new Error("cancelled");
-  }
-
-  const normalizedPath = normalizeSavePath(selected);
-  const ext = getExtension(normalizedPath);
-  if (TEXT_FORMAT_EXTENSIONS.has(ext)) {
+  const activeSheetId = workbook.getActiveSheet().getSheetId();
+  const snapshot = preparedSnapshot ?? workbook.save();
+  const ext = currentPath ? getExtension(currentPath) : "";
+  const warnings = snapshot.custom?.xlsxSaveWarnings;
+  const protectOriginal = ext === "xlsx" && Array.isArray(warnings) && warnings.length > 0;
+  if (protectOriginal) {
     const accepted = await confirm(
-      "CSV/TSV/TXT는 활성 시트의 값만 저장하며, 서식, 여러 시트, 수식 등의 정보가 보존되지 않을 수 있습니다. 계속 저장할까요?",
-      {
-        title: "텍스트 형식으로 저장",
-        kind: "warning",
-        okLabel: "저장",
-        cancelLabel: "취소",
-      },
+      "이 문서의 일부 요소는 저장할 때 달라지거나 사라질 수 있습니다.\n" +
+      warnings.join(", ") + "\n\n원본을 보존하려면 사본으로 저장해 주세요.",
+      { title: "원본 보호", kind: "warning", okLabel: "사본 저장", cancelLabel: "취소" },
     );
+    if (!accepted) throw new Error("cancelled");
+  }
+  const suggestXlsx =
+    ext === "xls" || (TEXT_FORMAT_EXTENSIONS.has(ext) && snapshot.sheetOrder.length > 1);
+  let path = currentPath;
 
-    if (!accepted) {
-      throw new Error("cancelled");
+  if (!path || saveAs || suggestXlsx || protectOriginal) {
+    const selected = await save({
+      filters: SAVE_SPREADSHEET_FILTERS,
+      defaultPath: protectOriginal && path
+        ? path.replace(/\.xlsx$/i, " - 사본.xlsx")
+        : suggestXlsx && path
+        ? path.replace(/\.[^.]+$/, ".xlsx")
+        : path ?? "새 통합문서.xlsx",
+    });
+    if (!selected) throw new Error("cancelled");
+    path = normalizeSavePath(selected);
+    if (protectOriginal && currentPath && documentPathKey(path) === documentPathKey(currentPath)) {
+      throw new Error("원본 파일과 다른 이름을 선택해 주세요.");
     }
   }
 
-  const snapshot = workbook.save();
-  await writeSnapshot(normalizedPath, snapshot);
+  await writeSnapshot(path, snapshot, activeSheetId);
+  if (TEXT_FORMAT_EXTENSIONS.has(getExtension(path)) && snapshot.sheetOrder.length > 1) {
+    return { path, dirty: true, exportedSheetOnly: true };
+  }
+  // A copy made by this app no longer contains the unsupported original elements.
+  if (protectOriginal) {
+    const custom = workbook.getCustomMetadata?.();
+    if (custom) workbook.setCustomMetadata?.({ ...custom, xlsxSaveWarnings: [] });
+  }
+  return { path, dirty: false };
+}
 
-  return { path: normalizedPath, dirty: false };
+export function saveSpreadsheet(
+  univerAPI: FUniver,
+  currentPath: string | null,
+  snapshot?: IWorkbookData,
+): Promise<DocumentState> {
+  return saveDocument(univerAPI, currentPath, false, snapshot);
+}
+
+export function saveSpreadsheetAs(
+  univerAPI: FUniver,
+  currentPath: string | null,
+  snapshot?: IWorkbookData,
+): Promise<DocumentState> {
+  return saveDocument(univerAPI, currentPath, true, snapshot);
 }
 
 export async function openPath(
@@ -439,78 +272,91 @@ export async function openPath(
   return { path, dirty: false };
 }
 
-export async function openFileBytes(
-  univerAPI: FUniver,
-  path: string,
-  bytes: number[] | Uint8Array,
-): Promise<DocumentState> {
-  const ext = getExtension(path);
-  const payload = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
-  const file = new File([payload], getFileName(path), {
-    type: mimeForExtension(ext),
-  });
-  const workbookData = await importFile(file);
-  loadWorkbookData(univerAPI, workbookData);
-  return { path, dirty: false };
-}
-
 export function getWindowTitle(path: string | null, dirty: boolean): string {
   const prefix = dirty ? "● " : "";
   if (!path) {
-    return `${prefix}기찬엑셀`;
+    return `${prefix}${APP_NAME}`;
   }
 
-  return `${prefix}${getFileName(path)} - 기찬엑셀`;
+  return `${prefix}${getFileName(path)} - ${APP_NAME}`;
 }
 
 const RECENT_FILES_FILE = "recent-files.json";
 const MAX_RECENT_FILES = 10;
 
-export async function readRecentFiles(): Promise<string[]> {
+const historyDir = { baseDir: BaseDirectory.AppLocalData };
+
+function normalizeHistory(entries: unknown): string[] {
+  if (!Array.isArray(entries)) return [];
+  const seen = new Set<string>();
+  const paths: string[] = [];
+  for (const path of entries) {
+    if (
+      typeof path !== "string" ||
+      path.trim() !== path ||
+      /[\x00-\x1f]/.test(path) ||
+      !OPEN_SPREADSHEET_FILTERS[0].extensions.includes(getExtension(path))
+    ) continue;
+    const key = documentPathKey(path);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    paths.push(path);
+    if (paths.length === MAX_RECENT_FILES) break;
+  }
+  return paths;
+}
+
+async function loadHistory(): Promise<string[]> {
+  if (!(await exists(RECENT_FILES_FILE, historyDir))) return [];
+  const text = await readTextFile(RECENT_FILES_FILE, historyDir);
   try {
-    const hasRecent = await exists(RECENT_FILES_FILE, {
-      baseDir: BaseDirectory.AppLocalData,
-    });
-    if (!hasRecent) {
-      return [];
-    }
-    const content = await readTextFile(RECENT_FILES_FILE, {
-      baseDir: BaseDirectory.AppLocalData,
-    });
-    const parsed = JSON.parse(content);
-    return Array.isArray(parsed) ? parsed : [];
+    return normalizeHistory(JSON.parse(text));
   } catch {
     return [];
   }
 }
 
-export async function addRecentFile(path: string): Promise<string[]> {
-  if (!path) {
-    return await readRecentFiles();
+// 최근 문서 파일의 읽기부터 갱신까지를 한 번에 잠근다. Web Locks가 없는 환경은
+// 같은 창에서 요청한 순서만 보장한다.
+let historyQueue = Promise.resolve();
+function queueHistory<T>(action: () => Promise<T>): Promise<T> {
+  if (globalThis.navigator?.locks) {
+    return navigator.locks.request(RECENT_FILES_FILE, action);
   }
-  try {
-    const list = await readRecentFiles();
-    const filtered = list.filter((p) => p !== path);
-    filtered.unshift(path);
-    const updated = filtered.slice(0, MAX_RECENT_FILES);
-    await writeTextFile(RECENT_FILES_FILE, JSON.stringify(updated), {
-      baseDir: BaseDirectory.AppLocalData,
-    });
+  const pending = historyQueue.then(action);
+  historyQueue = pending.then(() => undefined, () => undefined);
+  return pending;
+}
+
+export function readRecentFiles(): Promise<string[]> {
+  return queueHistory(loadHistory).catch(() => []);
+}
+
+export function addRecentFile(path: string): Promise<string[]> {
+  return queueHistory(async () => {
+    const added = normalizeHistory([path]);
+    let previous: string[];
+    try {
+      previous = await loadHistory();
+    } catch {
+      // 읽을 수 없었던 목록을 새 경로 하나로 덮어쓰지 않습니다.
+      return added;
+    }
+    if (!added.length) return previous;
+    const updated = normalizeHistory([path, ...previous]);
+    try {
+      await writeTextFile(RECENT_FILES_FILE, JSON.stringify(updated), historyDir);
+    } catch {
+      // 저장에 실패해도 현재 창에서는 방금 연 문서와 기존 목록을 유지합니다.
+    }
     return updated;
-  } catch {
-    return [];
-  }
+  });
 }
 
-export async function clearRecentFiles(): Promise<void> {
-  try {
-    const hasRecent = await exists(RECENT_FILES_FILE, {
-      baseDir: BaseDirectory.AppLocalData,
-    });
-    if (hasRecent) {
-      await remove(RECENT_FILES_FILE, {
-        baseDir: BaseDirectory.AppLocalData,
-      });
+export function clearRecentFiles(): Promise<void> {
+  return queueHistory(async () => {
+    if (await exists(RECENT_FILES_FILE, historyDir)) {
+      await remove(RECENT_FILES_FILE, historyDir);
     }
-  } catch {}
+  });
 }
